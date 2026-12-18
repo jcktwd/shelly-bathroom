@@ -42,7 +42,8 @@ function Deploy-ShellyScript {
     Write-Host " Source: $FilePath" -ForegroundColor Cyan
     Write-Host "========================================================" -ForegroundColor Cyan
 
-    $code = [System.IO.File]::ReadAllText($FilePath, [System.Text.Encoding]::UTF8)
+    $resolvedPath = (Resolve-Path $FilePath).ProviderPath
+    $code = [System.IO.File]::ReadAllText($resolvedPath, [System.Text.Encoding]::UTF8)
 
     # In-memory IP injection: Replace placeholder IPs with real peer IPs if provided
     if ($PeerIps) {
@@ -58,7 +59,32 @@ function Deploy-ShellyScript {
         }
     }
 
-    Write-Host "Payload size: $($code.Length) characters"
+    Write-Host "Raw file size: $($code.Length) characters"
+
+    # Strip comments and leading whitespace at upload time to minimize mJS RAM/flash footprint
+    $code = [regex]::Replace($code, '/\*[\s\S]*?\*/', '')
+    $code = [regex]::Replace($code, '(?m)^[ \t]*//.*$', '')
+    $code = [regex]::Replace($code, '(?m)^[ \t]+', '')
+    $code = [regex]::Replace($code, '(?m)^\s*[\r\n]+', '')
+    $code = ($code -replace "`r`n", "`n").Trim() + "`n"
+
+    Write-Host "Compacted payload size: $($code.Length) characters"
+
+    # Local syntax check via node -c if available
+    if (Get-Command node -ErrorAction SilentlyContinue) {
+        $tmpFile = Join-Path ([System.IO.Path]::GetTempPath()) ("shelly_check_" + [guid]::NewGuid().ToString("N") + ".js")
+        try {
+            [System.IO.File]::WriteAllText($tmpFile, $code, [System.Text.Encoding]::UTF8)
+            & node -c $tmpFile
+            if ($LASTEXITCODE -ne 0) {
+                Write-Error "Compacted JS failed syntax check! Aborting upload."
+                return $false
+            }
+            Write-Host "Local node -c syntax check passed." -ForegroundColor Green
+        } finally {
+            if (Test-Path $tmpFile) { Remove-Item $tmpFile -Force }
+        }
+    }
 
     # 1. Disable auto-restart and stop script
     Write-Host "Disabling auto-restart and stopping script $ScriptId..."
@@ -101,13 +127,14 @@ function Deploy-ShellyScript {
             id = $ScriptId
             append = $append
             code = $chunk
-        } | ConvertTo-Json
+        } | ConvertTo-Json -Compress
+        $payloadBytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
 
         $uploaded = $false
         for ($attempt = 1; $attempt -le 5; $attempt++) {
             try {
                 $putRes = Invoke-RestMethod -Proxy $null -Method Post -Uri "http://$DeviceIp/rpc/Script.PutCode" `
-                    -Body $payload -ContentType "application/json" -TimeoutSec 10
+                    -Body $payloadBytes -ContentType "application/json; charset=utf-8" -TimeoutSec 10
                 Write-Host "Uploaded chunk ($offset to $($offset + $len) of $($code.Length)): len=$($putRes.len)"
                 $uploaded = $true
                 break
@@ -145,7 +172,7 @@ function Deploy-ShellyScript {
         -ContentType "application/json" -TimeoutSec 5
     Write-Host "Started: $($startRes | ConvertTo-Json -Compress)"
 
-    Start-Sleep -Seconds 1
+    Start-Sleep -Seconds 4
 
     # 4. Check status
     $status = Invoke-RestMethod -Proxy $null -Uri "http://$DeviceIp/rpc/Script.GetStatus?id=$ScriptId" -TimeoutSec 5
@@ -182,14 +209,22 @@ if ($cfg.peers) {
     }
 }
 
+$ok = $true
 if ($Target -eq "central" -or $Target -eq "all") {
-    Deploy-ShellyScript -DeviceIp $cfg.central.ip -ScriptId $cfg.central.scriptId `
-        -FilePath "./scripts/central_controller.js" -PeerIps $peerIps
+    $res = Deploy-ShellyScript -DeviceIp $cfg.central.ip -ScriptId $cfg.central.scriptId `
+        -FilePath (Join-Path $PSScriptRoot "scripts\central_controller.js") -PeerIps $peerIps
+    if (-not $res) { $ok = $false }
 }
 
 if ($Target -eq "mirror" -or $Target -eq "all") {
-    Deploy-ShellyScript -DeviceIp $cfg.mirror.ip -ScriptId $cfg.mirror.scriptId `
-        -FilePath "./scripts/vanity_mirror_controller.js"
+    $res = Deploy-ShellyScript -DeviceIp $cfg.mirror.ip -ScriptId $cfg.mirror.scriptId `
+        -FilePath (Join-Path $PSScriptRoot "scripts\vanity_mirror_controller.js")
+    if (-not $res) { $ok = $false }
+}
+
+if (-not $ok) {
+    Write-Error "Deployment failed."
+    exit 1
 }
 
 Write-Host "`nDeployment completed successfully." -ForegroundColor Green
