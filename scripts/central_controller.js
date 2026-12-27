@@ -240,6 +240,14 @@ const TimerManager = {
 
   isActive: function (name) {
     return !!this._jobs[name];
+  },
+
+  nowMs: function () {
+    return this._nowMs();
+  },
+
+  nowSec: function () {
+    return Math.floor(this._nowMs() / 1000);
   }
 };
 
@@ -309,7 +317,7 @@ const HttpQueue = {
   _backoffUntil: {},
 
   post: function (ip, bodyStr, callback, coalesceKey) {
-    let now = Date.now();
+    let now = TimerManager.nowMs();
     if (this._backoffUntil[ip] && now < this._backoffUntil[ip]) {
       if (typeof callback === "function") {
         try { callback(null, -1, "peer_backoff"); } catch (e) {}
@@ -364,7 +372,7 @@ const HttpQueue = {
           self._fails[targetIp] = cnt;
           if (cnt >= 2) {
             let cooldownMs = (targetIp === CONFIG.towelRailIP) ? 180000 : 30000;
-            self._backoffUntil[targetIp] = Date.now() + cooldownMs;
+            self._backoffUntil[targetIp] = TimerManager.nowMs() + cooldownMs;
             logEvent("HttpQueue", "Peer " + targetIp + " unreachable (" + cnt + " fails), backing off " + (cooldownMs / 1000) + "s");
           }
         } else {
@@ -431,7 +439,7 @@ const StateRestorer = {
 
   save: function () {
     this.snapshot = {
-      ts: Date.now() / 1000,
+      ts: TimerManager.nowSec(),
       spotlightOn: (SpotlightService.state === STATES.LIGHT.ON),
       ambienceOn: (AmbienceService.state === STATES.LIGHT.ON),
       ambienceBrightness: AmbienceService.currentBrightness,
@@ -442,11 +450,11 @@ const StateRestorer = {
   restore: function () {
     if (!this.snapshot) return false;
 
-    let now = Date.now() / 1000;
+    let now = TimerManager.nowSec();
     let diff = now - this.snapshot.ts;
 
     if (diff <= CONFIG.restoreWindow) {
-      this.restoreUntilTs = Date.now() + 1000;
+      this.restoreUntilTs = TimerManager.nowMs() + 1000;
       logEvent("StateRestorer", "Restoring prior lighting state (" + diff.toFixed(1) + "s ago)");
 
       SpotlightService.set(this.snapshot.spotlightOn);
@@ -494,7 +502,7 @@ const SpotlightService = {
   },
 
   handleEvent: function (isOn) {
-    if (PresenceService.state === STATES.PRESENCE.WARNING || (Date.now() < StateRestorer.restoreUntilTs) || AlertService.isPlaying) return;
+    if (PresenceService.state === STATES.PRESENCE.WARNING || (TimerManager.nowMs() < StateRestorer.restoreUntilTs) || AlertService.isPlaying) return;
     this.state = isOn ? STATES.LIGHT.ON : STATES.LIGHT.OFF;
     this.armVacantGuard();
   }
@@ -565,11 +573,13 @@ const AmbienceService = {
     }
   },
 
-  set: function (turnOn, overrideBrightness) {
+  set: function (turnOn, overrideBrightness, transitionSec) {
     this.state = turnOn ? STATES.LIGHT.ON : STATES.LIGHT.OFF;
 
     if (!turnOn) {
-      let payload = JSON.stringify({ id: 1, method: "RGBW.Set", params: { id: 0, on: false } });
+      let offParams = { id: 0, on: false };
+      if (typeof transitionSec === "number") offParams.transition_duration = transitionSec;
+      let payload = JSON.stringify({ id: 1, method: "RGBW.Set", params: offParams });
       HttpQueue.post(CONFIG.plinthIP, payload, null, "rgbw_set");
       return;
     }
@@ -587,10 +597,12 @@ const AmbienceService = {
     this.currentBrightness = bPct;
 
     let whiteVal = Math.round(bPct * 2.55); // 0-100% -> 0-255
+    let onParams = { id: 0, on: true, brightness: bPct, white: whiteVal };
+    if (typeof transitionSec === "number") onParams.transition_duration = transitionSec;
     let payload = JSON.stringify({
       id: 1,
       method: "RGBW.Set",
-      params: { id: 0, on: true, brightness: bPct, white: whiteVal }
+      params: onParams
     });
     HttpQueue.post(CONFIG.plinthIP, payload, null, "rgbw_set");
     logEvent("Ambience", "Set ON at " + bPct + "% brightness (white: " + whiteVal + ") [NightMode: " + nightActive + "]");
@@ -619,8 +631,8 @@ const PresenceService = {
       TimerManager.cancel("pulse_toggle");
       TimerManager.cancel("vacant_light_guard");
 
-      // If fan was in manual overrun pending turn-off, re-engage it to active manual run
-      if (FanService.state === STATES.FAN.OFF_PENDING && !FanService.targetHum) {
+      // If fan was in manual overrun pending turn-off (or ON_MANUAL with overrun armed), re-engage active manual run
+      if ((FanService.state === STATES.FAN.OFF_PENDING && !FanService.targetHum) || (FanService.state === STATES.FAN.ON_MANUAL && FanService.pendingOffTs > 0)) {
         logEvent("Fan", "Occupant returned during manual overrun -> Re-engaging ON_MANUAL");
         TimerManager.cancel("fan_off");
         FanService.pendingOffTs = 0;
@@ -637,8 +649,8 @@ const PresenceService = {
 
       // Try to restore previous lighting snapshot if re-triggered within 15s
       let wasRestored = StateRestorer.restore();
-      if (!wasRestored && this.state === STATES.PRESENCE.VACANT) {
-        // First entry into vacant room:
+      if (!wasRestored && this.state !== STATES.PRESENCE.PRESENT) {
+        // First entry into vacant room (or cancelled warning without snapshot):
         // Plinth turns on at Nighttime (30%) or Daytime (100%) brightness automatically!
         AmbienceService.set(true);
         MirrorService.set(true);
@@ -659,6 +671,14 @@ const PresenceService = {
   },
 
   enterWarning: function () {
+    if (AlertService.isPlaying) {
+      TimerManager.start("presence_warning", 2, function () {
+        if (PresenceService.state !== STATES.PRESENCE.VACANT) {
+          PresenceService.enterWarning();
+        }
+      });
+      return;
+    }
     this.state = STATES.PRESENCE.WARNING;
     logEvent("Presence", "Entering 10s Pre-Vacancy Warning Flash");
     StateRestorer.save();
@@ -688,6 +708,9 @@ const PresenceService = {
     this.state = STATES.PRESENCE.VACANT;
     TimerManager.cancel("pulse_toggle");
     TimerManager.cancel("vacant_light_guard");
+    if (StateRestorer.snapshot) {
+      StateRestorer.snapshot.ts = TimerManager.nowSec();
+    }
     logEvent("Presence", "Room Cleared -> Vacant");
 
     SpotlightService.set(false);
@@ -711,12 +734,12 @@ const HumidityService = {
   lastProcessTs: 0,
 
   update: function (currentHum) {
-    let now = Date.now();
+    let now = TimerManager.nowMs();
     if ((now - this.lastProcessTs) < 5000) return;
     this.lastProcessTs = now;
 
     // Run fan watchdog checks on each sensor update
-    let now_ts = Math.floor(now / 1000);
+    let now_ts = Math.floor(Date.now() / 1000);
     FanService.checkWatchdog(now_ts);
 
     // ANTI-CREEP BASELINE LOCK:
@@ -754,7 +777,7 @@ const ThermostatService = {
   lastKeepAliveTs: 0,
 
   update: function (currentTemp) {
-    let now = Date.now();
+    let now = TimerManager.nowMs();
     if ((now - this.lastCheckTs) < 30000) return; // Evaluate at most every 30 seconds
     this.lastCheckTs = now;
 
@@ -775,31 +798,20 @@ const ThermostatService = {
       return;
     }
 
-    let nowSec = Math.floor(now / 1000);
+    let nowSec = TimerManager.nowSec();
 
     // Normal Daytime: Turn ON towel rail if room temperature drops below setpoint (< 16.0°C)
-    if (currentTemp < CONFIG.thermoSetpoint) {
-      if (!this.isHeating) {
-        let payload = JSON.stringify({ id: 1, method: "Switch.Set", params: { id: 0, on: true } });
-        HttpQueue.post(CONFIG.towelRailIP, payload, function (res, err) {
-          if (!err && res && res.code === 200) {
-            ThermostatService.isHeating = true;
-            ThermostatService.lastKeepAliveTs = Math.floor(Date.now() / 1000);
-            logEvent("Thermostat", "Temp (" + currentTemp.toFixed(1) + "°C) < Setpoint (" + CONFIG.thermoSetpoint + "°C). Turning Towel Rail ON");
-          } else {
-            logEvent("Thermostat", "Towel rail ON failed (will retry after backoff)");
-          }
-        }, "towel_set");
-      } else if ((nowSec - this.lastKeepAliveTs) >= CONFIG.thermoKeepAliveInterval) {
-        // Keep-alive refresh: resets the Mini's 1-hour hardware safety timer
-        let payload = JSON.stringify({ id: 1, method: "Switch.Set", params: { id: 0, on: true } });
-        HttpQueue.post(CONFIG.towelRailIP, payload, function (res, err) {
-          if (!err && res && res.code === 200) {
-            ThermostatService.lastKeepAliveTs = Math.floor(Date.now() / 1000);
-            logEvent("Thermostat", "Keep-alive pulse to Towel Rail (resets 1h hardware safety timer)");
-          }
-        }, "towel_set");
-      }
+    if (currentTemp < CONFIG.thermoSetpoint && !this.isHeating) {
+      let payload = JSON.stringify({ id: 1, method: "Switch.Set", params: { id: 0, on: true } });
+      HttpQueue.post(CONFIG.towelRailIP, payload, function (res, err) {
+        if (!err && res && res.code === 200) {
+          ThermostatService.isHeating = true;
+          ThermostatService.lastKeepAliveTs = TimerManager.nowSec();
+          logEvent("Thermostat", "Temp (" + currentTemp.toFixed(1) + "°C) < Setpoint (" + CONFIG.thermoSetpoint + "°C). Turning Towel Rail ON");
+        } else {
+          logEvent("Thermostat", "Towel rail ON failed (will retry after backoff)");
+        }
+      }, "towel_set");
     }
     // Turn OFF when room recovers past setpoint + hysteresis (>= 18.0°C)
     else if (currentTemp >= (CONFIG.thermoSetpoint + CONFIG.thermoHyst) && this.isHeating) {
@@ -811,6 +823,16 @@ const ThermostatService = {
           logEvent("Thermostat", "Temp (" + currentTemp.toFixed(1) + "°C) recovered. Turning Towel Rail OFF");
         } else {
           logEvent("Thermostat", "Failed to turn Towel Rail OFF: " + err);
+        }
+      }, "towel_set");
+    }
+    // Keep-alive refresh across full heating & hysteresis band: resets Mini's 1-hour safety timer
+    else if (this.isHeating && (nowSec - this.lastKeepAliveTs) >= CONFIG.thermoKeepAliveInterval) {
+      let payload = JSON.stringify({ id: 1, method: "Switch.Set", params: { id: 0, on: true } });
+      HttpQueue.post(CONFIG.towelRailIP, payload, function (res, err) {
+        if (!err && res && res.code === 200) {
+          ThermostatService.lastKeepAliveTs = TimerManager.nowSec();
+          logEvent("Thermostat", "Keep-alive pulse to Towel Rail (resets 1h hardware safety timer)");
         }
       }, "towel_set");
     }
@@ -830,6 +852,7 @@ const FanService = {
 
   isBlocked: function (now_ts) {
     if (!this.blockUntilTs) return false;
+    if (now_ts < 1700000000) return true; // Clock not yet SNTP-synced; preserve KVS quiet block
     if (this.blockUntilTs > (now_ts + 86400)) { // Watchdog for RTC jump
       this.blockUntilTs = 0;
       writeKVS("auto_block_ts", 0);
@@ -847,21 +870,23 @@ const FanService = {
   },
 
   checkWatchdog: function (now_ts) {
-    // 1. Quiet block expiry check (no timer needed)
+    // 1. Quiet block expiry check (wall-clock timestamp persisted in KVS)
     this.isBlocked(now_ts);
 
-    // 2. Overrun / MinRun Pending Off check (fail-safe for long timers)
+    let monoSec = TimerManager.nowSec();
+
+    // 2. Overrun / MinRun Pending Off check (monotonic fail-safe for long timers)
     if (this.pendingOffTs > 0 && (this.state === STATES.FAN.OFF_PENDING || this.state === STATES.FAN.ON_MANUAL)) {
-      if (now_ts >= this.pendingOffTs) {
+      if (monoSec >= this.pendingOffTs) {
         this.pendingOffTs = 0;
         this._transition(STATES.FAN.OFF, "Overrun/MinRun Complete (Watchdog)");
         return;
       }
     }
 
-    // 3. Max runtime safety cutoff (2h) (no timer needed)
+    // 3. Max runtime safety cutoff (2h, monotonic)
     if ((this.state === STATES.FAN.ON_HUM || this.state === STATES.FAN.ON_MANUAL) && this.startTime > 0) {
-      if ((now_ts - this.startTime) >= CONFIG.fanMaxRun) {
+      if ((monoSec - this.startTime) >= CONFIG.fanMaxRun) {
         this._transition(STATES.FAN.OFF, "Max Runtime Cutoff (2h)");
       }
     }
@@ -869,6 +894,7 @@ const FanService = {
 
   requestOn: function (reason, targetVal) {
     let now_ts = Math.floor(Date.now() / 1000);
+    let monoSec = TimerManager.nowSec();
     this.pendingOffTs = 0;
 
     if (reason === "HumiditySpike") {
@@ -889,7 +915,7 @@ const FanService = {
       // If forced on while room is vacant, run for manual overrun
       if (PresenceService.state === STATES.PRESENCE.VACANT) {
         let overrun = CONFIG.fanManualOverrun || CONFIG.fanMinRun;
-        this.pendingOffTs = now_ts + overrun;
+        this.pendingOffTs = monoSec + overrun;
         TimerManager.start("fan_off", overrun, function () {
           FanService._transition(STATES.FAN.OFF, "Vacant Manual Overrun Complete");
         });
@@ -902,8 +928,8 @@ const FanService = {
       // TargetReached ONLY applies to humidity extraction!
       if (this.state !== STATES.FAN.ON_HUM) return;
 
-      let now_ts = Math.floor(Date.now() / 1000);
-      let runtime = now_ts - this.startTime;
+      let monoSec = TimerManager.nowSec();
+      let runtime = monoSec - this.startTime;
 
       if (runtime >= CONFIG.fanMinRun) {
         this.pendingOffTs = 0;
@@ -912,7 +938,7 @@ const FanService = {
         // Enforce 10-minute minimum drying period
         let remaining = CONFIG.fanMinRun - runtime;
         logEvent("Fan", "Target reached, but honoring MinRun (" + remaining + "s left)");
-        this.pendingOffTs = now_ts + remaining;
+        this.pendingOffTs = monoSec + remaining;
         this._transition(STATES.FAN.OFF_PENDING, "MinRun Wait");
 
         TimerManager.start("fan_off", remaining, function () {
@@ -924,9 +950,9 @@ const FanService = {
       if (this.state !== STATES.FAN.ON_MANUAL) return;
 
       let minRun = CONFIG.fanManualOverrun || CONFIG.fanMinRun;
-      let now_ts = Math.floor(Date.now() / 1000);
+      let monoSec = TimerManager.nowSec();
       logEvent("Fan", "Vacancy occurred; running manual/odor overrun (" + minRun + "s)");
-      this.pendingOffTs = now_ts + minRun;
+      this.pendingOffTs = monoSec + minRun;
       this._transition(STATES.FAN.OFF_PENDING, "Manual Overrun");
 
       TimerManager.start("fan_off", minRun, function () {
@@ -959,7 +985,7 @@ const FanService = {
 
     if (newState === STATES.FAN.ON_HUM || newState === STATES.FAN.ON_MANUAL) {
       LocalRpc.call("Switch.Set", { id: CONFIG.swFan, on: true });
-      if (!this.startTime) this.startTime = Math.floor(Date.now() / 1000);
+      if (!this.startTime) this.startTime = TimerManager.nowSec();
     } else if (newState === STATES.FAN.OFF || newState === STATES.FAN.OFF_BLOCKED) {
       LocalRpc.call("Switch.Set", { id: CONFIG.swFan, on: false });
       this.startTime = 0;
@@ -969,8 +995,12 @@ const FanService = {
   },
 
   handleEvent: function (isOn) {
-    if (isOn && this.state === STATES.FAN.OFF) {
-      this._transition(STATES.FAN.ON_MANUAL, "App Override ON");
+    if (isOn && (this.state === STATES.FAN.OFF || this.state === STATES.FAN.OFF_BLOCKED)) {
+      if (this.state === STATES.FAN.OFF_BLOCKED) {
+        this.blockUntilTs = 0;
+        writeKVS("auto_block_ts", 0);
+      }
+      this.requestOn("Manual");
     } else if (!isOn && this.state !== STATES.FAN.OFF && this.state !== STATES.FAN.OFF_BLOCKED) {
       this._transition(STATES.FAN.OFF, "App Override OFF");
     }
@@ -983,29 +1013,23 @@ const FanService = {
 
 const AlertService = {
   isPlaying: false,
+  userToggledLight: false,
 
   trigger: function (patternName) {
     if (this.isPlaying) return;
     let selectedPattern = PATTERNS[patternName] || PATTERNS.doorbell;
 
     this.isPlaying = true;
+    this.userToggledLight = false;
     logEvent("Alert", "Playing Visual Scene: " + patternName + " (repeat: " + selectedPattern.repeat + ")");
 
     // 1. Snapshot active room lighting and plinth brightness
     let preDownlightOn = (SpotlightService.state === STATES.LIGHT.ON);
     let prePlinthOn = (AmbienceService.state === STATES.LIGHT.ON);
     let prePlinthBrightness = AmbienceService.currentBrightness;
-
-    // 2. Configure plinth transition for the alert (e.g. 0.0s instant snap)
     let alertTransition = (typeof selectedPattern.plinthTransition === "number") ? selectedPattern.plinthTransition : 0.0;
-    let setConfigPayload = JSON.stringify({
-      id: 1,
-      method: "RGBW.SetConfig",
-      params: { id: 0, config: { transition_duration: alertTransition } }
-    });
-    HttpQueue.post(CONFIG.plinthIP, setConfigPayload, null, "rgbw_cfg");
 
-    // 3. Build flat execution sequence based on repeat count
+    // 2. Build flat execution sequence based on repeat count
     let sequence = [];
     for (let r = 0; r < selectedPattern.repeat; r++) {
       for (let s = 0; s < selectedPattern.steps.length; s++) {
@@ -1013,7 +1037,7 @@ const AlertService = {
       }
     }
 
-    // 4. Step through sequence on the configured interval
+    // 3. Step through sequence using inline transition_duration (zero flash writes)
     let stepIndex = 0;
     TimerManager.interval("alert_runner", selectedPattern.intervalSec, function () {
       if (stepIndex < sequence.length) {
@@ -1027,48 +1051,61 @@ const AlertService = {
         // Plinth control with optional explicit brightness override
         if (typeof step.plinth !== "undefined") {
           if (typeof step.plinth === "boolean") {
-            AmbienceService.set(step.plinth);
+            AmbienceService.set(step.plinth, null, alertTransition);
           } else if (typeof step.plinth === "object") {
-            AmbienceService.set(step.plinth.on, step.plinth.brightness);
+            AmbienceService.set(step.plinth.on, step.plinth.brightness, alertTransition);
           }
         }
         stepIndex++;
       } else {
-        // Sequence Complete: Restore normal operation fade duration (1.0s) & pre-alert state
+        // Sequence Complete: Restore normal fade duration & state matching current occupancy
         TimerManager.cancel("alert_runner");
-        logEvent("Alert", "Scene finished. Restoring normal fade (" + CONFIG.plinthNormalTransition + "s) & prior lighting.");
+        logEvent("Alert", "Scene finished. Restoring normal fade (" + CONFIG.plinthNormalTransition + "s) & lighting.");
 
-        let restoreConfigPayload = JSON.stringify({
-          id: 1,
-          method: "RGBW.SetConfig",
-          params: { id: 0, config: { transition_duration: CONFIG.plinthNormalTransition } }
-        });
-        HttpQueue.post(CONFIG.plinthIP, restoreConfigPayload, null, "rgbw_cfg");
-
-        // If room became occupied during alert, preserve active occupancy lighting!
-        if (PresenceService.state === STATES.PRESENCE.PRESENT) {
-          logEvent("Alert", "Room occupied during alert; maintaining active occupancy lighting.");
-          SpotlightService.set(preDownlightOn);
-          AmbienceService.set(true);
+        if (PresenceService.state === STATES.PRESENCE.VACANT) {
+          if (!AlertService.userToggledLight) {
+            SpotlightService.set(false);
+          }
+          AmbienceService.set(false, null, CONFIG.plinthNormalTransition);
+        } else if (PresenceService.state === STATES.PRESENCE.PRESENT) {
+          if (!AlertService.userToggledLight) {
+            SpotlightService.set(preDownlightOn);
+          }
+          AmbienceService.set(true, null, CONFIG.plinthNormalTransition);
         } else {
-          SpotlightService.set(preDownlightOn);
-          AmbienceService.set(prePlinthOn, prePlinthBrightness);
+          if (!AlertService.userToggledLight) {
+            SpotlightService.set(preDownlightOn);
+          }
+          AmbienceService.set(prePlinthOn, prePlinthBrightness, CONFIG.plinthNormalTransition);
         }
 
         TimerManager.start("alert_cooldown", 1, function () {
           AlertService.isPlaying = false;
+          AlertService.userToggledLight = false;
         });
       }
     });
   }
 };
 
+function parseQueryParam(queryStr, key) {
+  if (!queryStr || typeof queryStr !== "string") return "";
+  let parts = queryStr.split("&");
+  for (let i = 0; i < parts.length; i++) {
+    let kv = parts[i].split("=");
+    if (kv[0] === key && kv.length > 1) return kv[1];
+  }
+  return "";
+}
+
 // Register HTTP Endpoints (called after boot settle delay)
 function registerEndpoints() {
   if (typeof HTTPServer !== "undefined" && typeof HTTPServer.registerEndpoint === "function") {
     HTTPServer.registerEndpoint("alert", function (req, res) {
+      res.headers = [["Content-Type", "application/json"]];
       try {
-        let pattern = (req && req.query && req.query.pattern) ? req.query.pattern : "doorbell";
+        let rawPattern = (req && typeof req.query === "string") ? parseQueryParam(req.query, "pattern") : "";
+        let pattern = (rawPattern && PATTERNS[rawPattern]) ? rawPattern : "doorbell";
         AlertService.trigger(pattern);
         res.code = 200;
         res.body = JSON.stringify({ success: true, pattern: pattern });
@@ -1082,11 +1119,12 @@ function registerEndpoints() {
     logEvent("System", "Registered HTTP Endpoint: /script/1/alert");
 
     HTTPServer.registerEndpoint("status", function (req, res) {
+      res.headers = [["Content-Type", "application/json"]];
       try {
-        let now = Date.now();
-        let now_ts = Math.floor(now / 1000);
+        let now_ts = Math.floor(Date.now() / 1000);
+        let monoSec = TimerManager.nowSec();
 
-        let fanRuntime = (FanService.startTime > 0) ? (now_ts - FanService.startTime) : 0;
+        let fanRuntime = (FanService.startTime > 0 && monoSec >= FanService.startTime) ? (monoSec - FanService.startTime) : 0;
         let blockRemaining = (FanService.blockUntilTs > now_ts) ? (FanService.blockUntilTs - now_ts) : 0;
 
         let sHum = Shelly.getComponentStatus(CONFIG.humSensor);
@@ -1170,7 +1208,7 @@ const PullCordService = {
   cooldownUntilTs: 0,
 
   handlePull: function () {
-    let now = Date.now();
+    let now = TimerManager.nowMs();
 
     // 1. Debounce rapid contact chatter / mechanical switch bounce (< 150ms)
     if ((now - this.lastEventTs) < 150) return;
@@ -1183,16 +1221,30 @@ const PullCordService = {
       // FIRST PULL:
       this.gestureActive = true;
 
+      let cancelledWarning = false;
       if (PresenceService.state === STATES.PRESENCE.WARNING) {
         TimerManager.cancel("presence_warning");
         TimerManager.cancel("pulse_toggle");
         StateRestorer.snapshot = null;
         PresenceService.state = STATES.PRESENCE.VACANT;
+        cancelledWarning = true;
         logEvent("PullCord", "Cancelled pre-vacancy warning flash");
+      }
+
+      if (AlertService.isPlaying) {
+        AlertService.userToggledLight = true;
       }
 
       // Switch downlights on/off immediately
       SpotlightService.toggle();
+
+      if (cancelledWarning && SpotlightService.state === STATES.LIGHT.OFF) {
+        AmbienceService.set(false);
+        MirrorService.set(false);
+        if (FanService.state === STATES.FAN.ON_MANUAL) {
+          FanService.requestOff("Vacancy");
+        }
+      }
 
       // Arm gesture window timer
       TimerManager.start("pull_gesture", CONFIG.doublePullGap / 1000, function () {
@@ -1207,7 +1259,11 @@ const PullCordService = {
       this.gestureActive = false;
 
       // Double Pull Confirmed: Leave downlights as toggled, toggle fan / quiet block
-      if (FanService.state === STATES.FAN.OFF) {
+      if (FanService.state === STATES.FAN.OFF || FanService.state === STATES.FAN.OFF_BLOCKED) {
+        if (FanService.state === STATES.FAN.OFF_BLOCKED) {
+          FanService.blockUntilTs = 0;
+          writeKVS("auto_block_ts", 0);
+        }
         logEvent("PullCord", "Double Pull: Fan ON");
         FanService.requestOn("Manual");
       } else {
@@ -1275,10 +1331,22 @@ function init() {
   try {
     logEvent("System", "Central Bathroom Controller V3 Online (Complete Service Architecture)");
 
-    // Initial read of light sensor for background ambient level
-    let sLight = Shelly.getComponentStatus(CONFIG.lightSensor);
-    if (sLight && typeof sLight.value === "boolean") {
-      AmbienceService.lastBackgroundDark = !sLight.value;
+    // Seed initial physical relay states FIRST so ambient light baseline isn't poisoned by active downlights
+    let lightCheck = Shelly.getComponentStatus("switch:" + CONFIG.swLight);
+    if (lightCheck) SpotlightService.state = lightCheck.output ? STATES.LIGHT.ON : STATES.LIGHT.OFF;
+
+    let fanCheck = Shelly.getComponentStatus("switch:" + CONFIG.swFan);
+    if (fanCheck && fanCheck.output) {
+      FanService.state = STATES.FAN.ON_MANUAL;
+      FanService.startTime = TimerManager.nowSec();
+    }
+
+    // Initial read of light sensor only when downlights are OFF
+    if (SpotlightService.state === STATES.LIGHT.OFF) {
+      let sLight = Shelly.getComponentStatus(CONFIG.lightSensor);
+      if (sLight && typeof sLight.value === "boolean") {
+        AmbienceService.lastBackgroundDark = !sLight.value;
+      }
     }
 
     // Initial read of battery sensor
@@ -1294,17 +1362,7 @@ function init() {
       logEvent("Humidity", "Initialized EMA from current sensor: " + sHum.value + "%");
     }
 
-    // Seed initial physical relay states immediately so pull cord toggles accurately at t=0
-    let lightCheck = Shelly.getComponentStatus("switch:" + CONFIG.swLight);
-    if (lightCheck) SpotlightService.state = lightCheck.output ? STATES.LIGHT.ON : STATES.LIGHT.OFF;
-
-    let fanCheck = Shelly.getComponentStatus("switch:" + CONFIG.swFan);
-    if (fanCheck && fanCheck.output) {
-      FanService.state = STATES.FAN.ON_MANUAL;
-      FanService.startTime = Math.floor(Date.now() / 1000);
-    }
-
-    // Defer HTTP endpoints, KVS loads, and boot occupancy check by 3s to avoid cold-boot RPC storms
+    // Defer HTTP endpoints, KVS loads, peer seeding, and boot occupancy check by 3s
     TimerManager.start("boot_init", 3, function () {
       registerEndpoints();
 
@@ -1318,9 +1376,30 @@ function init() {
       LocalRpc.call("KVS.Get", { key: "auto_block_ts" }, function (res, errCode) {
         if (!errCode && res && typeof res.value === "number") {
           FanService.blockUntilTs = res.value;
+          let now_ts = Math.floor(Date.now() / 1000);
+          if ((now_ts < 1700000000 && res.value > 0) || (now_ts >= 1700000000 && res.value > now_ts)) {
+            if (FanService.state === STATES.FAN.OFF) {
+              FanService.state = STATES.FAN.OFF_BLOCKED;
+            }
+          }
           logEvent("Fan", "Loaded auto_block_ts from KVS: " + res.value);
         }
       });
+
+      // Seed towel rail heating state on boot if reachable
+      let towelQuery = JSON.stringify({ id: 1, method: "Switch.GetStatus", params: { id: 0 } });
+      HttpQueue.post(CONFIG.towelRailIP, towelQuery, function (res, err) {
+        if (!err && res && res.code === 200 && res.body) {
+          try {
+            let parsed = JSON.parse(res.body);
+            if (parsed && parsed.result && parsed.result.output === true) {
+              ThermostatService.isHeating = true;
+              ThermostatService.lastKeepAliveTs = TimerManager.nowSec();
+              logEvent("Thermostat", "Seeded towel rail ON on boot");
+            }
+          } catch (e) {}
+        }
+      }, "towel_init");
 
       let pirCheck = Shelly.getComponentStatus(CONFIG.inputPIR);
       if (pirCheck && pirCheck.state === true && PresenceService.state === STATES.PRESENCE.VACANT) {
@@ -1332,7 +1411,7 @@ function init() {
         }
         if (FanService.state === STATES.FAN.ON_MANUAL && FanService.pendingOffTs === 0) {
           let overrun = CONFIG.fanManualOverrun || CONFIG.fanMinRun;
-          FanService.pendingOffTs = Math.floor(Date.now() / 1000) + overrun;
+          FanService.pendingOffTs = TimerManager.nowSec() + overrun;
           TimerManager.start("fan_off", overrun, function () {
             FanService._transition(STATES.FAN.OFF, "Boot Vacant Fan Overrun Complete");
           });
@@ -1341,10 +1420,14 @@ function init() {
       }
     });
 
-    // Recurring 10-second watchdog tick: failsafe for fan overrun, max runtime, and quiet blocks
+    // Recurring 10-second watchdog tick: failsafe for fan overrun, max runtime, quiet blocks, and steady-temp thermostat
     TimerManager.interval("watchdog", 10, function () {
       let now_ts = Math.floor(Date.now() / 1000);
       FanService.checkWatchdog(now_ts);
+      let sTemp = Shelly.getComponentStatus(CONFIG.tempSensor);
+      if (sTemp && typeof sTemp.value === "number") {
+        ThermostatService.update(sTemp.value);
+      }
     });
   } catch (e) {
     logEvent("System", "Fatal bootstrap error caught: " + e);

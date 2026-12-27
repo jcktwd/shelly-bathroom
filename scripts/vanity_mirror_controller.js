@@ -45,7 +45,7 @@ const Logger = {
 let actualMirrorState = false;
 let targetMirrorState = false;
 let isPulsing = false;
-let isUpdatingVirtual = false;
+let virtualUpdateInFlight = 0;
 let isInitialized = false;
 let retryCount = 0;
 
@@ -53,34 +53,53 @@ let inputDebounceTimer = null;
 let virtualDebounceTimer = null;
 let verifyTimer = null;
 let autoOffTimer = null;
-let turnOnTimestamp = 0;
+let turnOnUptime = 0;
+
+function getSysUptime() {
+    try {
+        let sys = Shelly.getComponentStatus("sys");
+        if (sys && typeof sys.uptime === "number") return sys.uptime;
+    } catch (e) {}
+    return 0;
+}
 
 // Update the Virtual Boolean component without triggering a loop
 function updateVirtualState(state) {
-    isUpdatingVirtual = true;
-    Shelly.call("Boolean.Set", { id: CONFIG.vcMirrorState, value: state }, function (res, err) {
-        isUpdatingVirtual = false;
-        if (err) {
-            Logger.warn("Virtual", "Failed to update Boolean:" + CONFIG.vcMirrorState);
-        }
-    });
+    virtualUpdateInFlight++;
+    try {
+        Shelly.call("Boolean.Set", { id: CONFIG.vcMirrorState, value: state }, function (res, err) {
+            virtualUpdateInFlight--;
+            if (virtualUpdateInFlight < 0) virtualUpdateInFlight = 0;
+            if (err) {
+                Logger.warn("Virtual", "Failed to update Boolean:" + CONFIG.vcMirrorState);
+            }
+        });
+    } catch (e) {
+        virtualUpdateInFlight--;
+        if (virtualUpdateInFlight < 0) virtualUpdateInFlight = 0;
+        Logger.error("Virtual", "Boolean.Set exception: " + e);
+    }
 }
 
 // Reset any pending safety auto-off timer
 function resetAutoOffTimer() {
     if (autoOffTimer !== null) {
-        Timer.clear(autoOffTimer);
+        try { Timer.clear(autoOffTimer); } catch (e) {}
         autoOffTimer = null;
     }
-    turnOnTimestamp = 0;
+    turnOnUptime = 0;
 
     if (actualMirrorState && CONFIG.autoOffMinutes > 0) {
-        turnOnTimestamp = Math.floor(Date.now() / 1000);
+        turnOnUptime = getSysUptime();
         autoOffTimer = Timer.set(CONFIG.autoOffMinutes * 60 * 1000, false, function () {
             autoOffTimer = null;
-            if (actualMirrorState) {
-                Logger.warn("Watchdog", "Mirror exceeded maximum runtime of " + CONFIG.autoOffMinutes + "m. Auto-powering off.");
-                requestTargetState(false);
+            try {
+                if (actualMirrorState) {
+                    Logger.warn("Watchdog", "Mirror exceeded maximum runtime of " + CONFIG.autoOffMinutes + "m. Auto-powering off.");
+                    requestTargetState(false);
+                }
+            } catch (e) {
+                Logger.error("Watchdog", "Auto-off callback error: " + e);
             }
         });
     }
@@ -89,8 +108,43 @@ function resetAutoOffTimer() {
 // Clean up pending verification timer
 function clearVerifyTimer() {
     if (verifyTimer !== null) {
-        Timer.clear(verifyTimer);
+        try { Timer.clear(verifyTimer); } catch (e) {}
         verifyTimer = null;
+    }
+}
+
+function scheduleVerify() {
+    clearVerifyTimer();
+    verifyTimer = Timer.set(CONFIG.verifyDelay, false, function () {
+        verifyTimer = null;
+        try {
+            checkSync();
+        } catch (e) {
+            Logger.error("Sync", "checkSync error: " + e);
+        }
+    });
+}
+
+function openRelay(isRetry) {
+    try {
+        Shelly.call("Switch.Set", { id: CONFIG.outRelay, on: false }, function (res2, err2) {
+            if (err2 && !isRetry) {
+                Logger.error("Relay", "Failed to open relay, retrying once: " + JSON.stringify(err2));
+                Timer.set(200, false, function () {
+                    openRelay(true);
+                });
+                return;
+            }
+            if (err2) {
+                Logger.error("Relay", "Failed to open relay on retry: " + JSON.stringify(err2));
+            }
+            isPulsing = false;
+            scheduleVerify();
+        });
+    } catch (e) {
+        Logger.error("Relay", "Exception opening relay: " + e);
+        isPulsing = false;
+        scheduleVerify();
     }
 }
 
@@ -104,28 +158,24 @@ function pulseIR() {
 
     Logger.info("Sync", "Pulsing IR line (Attempt " + (retryCount + 1) + "/" + CONFIG.maxRetries + ")...");
 
-    Shelly.call("Switch.Set", { id: CONFIG.outRelay, on: true }, function (res, err) {
-        if (err) {
-            Logger.error("Relay", "Failed to close relay: " + JSON.stringify(err));
-            isPulsing = false;
-            return;
-        }
-
-        Timer.set(CONFIG.pulseDuration, false, function () {
-            Shelly.call("Switch.Set", { id: CONFIG.outRelay, on: false }, function (res2, err2) {
+    try {
+        Shelly.call("Switch.Set", { id: CONFIG.outRelay, on: true }, function (res, err) {
+            if (err) {
+                Logger.error("Relay", "Failed to close relay: " + JSON.stringify(err));
                 isPulsing = false;
-                if (err2) {
-                    Logger.error("Relay", "Failed to open relay: " + JSON.stringify(err2));
-                }
+                scheduleVerify();
+                return;
+            }
 
-                // Verify physical response after allowing internal mirror controller to switch
-                verifyTimer = Timer.set(CONFIG.verifyDelay, false, function () {
-                    verifyTimer = null;
-                    checkSync();
-                });
+            Timer.set(CONFIG.pulseDuration, false, function () {
+                openRelay(false);
             });
         });
-    });
+    } catch (e) {
+        Logger.error("Relay", "Exception closing relay: " + e);
+        isPulsing = false;
+        scheduleVerify();
+    }
 }
 
 // Check whether physical state matches target state
@@ -173,6 +223,15 @@ function requestTargetState(newTarget) {
 
     virtualDebounceTimer = Timer.set(CONFIG.virtualDebounceMs, false, function () {
         virtualDebounceTimer = null;
+        try {
+            if (actualMirrorState !== targetMirrorState && !isPulsing && verifyTimer === null) {
+                Logger.info("Virtual", "Reconciling deferred target state: " + targetMirrorState);
+                retryCount = 0;
+                pulseIR();
+            }
+        } catch (e) {
+            Logger.error("Virtual", "Debounce reconcile error: " + e);
+        }
     });
 
     retryCount = 0;
@@ -193,20 +252,27 @@ function handlePhysicalInputChange(newState) {
 
     inputDebounceTimer = Timer.set(CONFIG.inputDebounceMs, false, function () {
         inputDebounceTimer = null;
-        actualMirrorState = newState;
-        Logger.info("Input", "Physical mirror state settled: " + (actualMirrorState ? "ON" : "OFF"));
+        try {
+            let prevState = actualMirrorState;
+            actualMirrorState = newState;
+            Logger.info("Input", "Physical mirror state settled: " + (actualMirrorState ? "ON" : "OFF"));
 
-        // If a sync was in progress and we reached the target state, clear retries
-        if (actualMirrorState === targetMirrorState) {
-            retryCount = 0;
-            clearVerifyTimer();
-        } else if (!isPulsing && verifyTimer === null) {
-            // Physical manual hand wave by a human: sync target and virtual component
-            targetMirrorState = actualMirrorState;
-            updateVirtualState(actualMirrorState);
+            // If a sync was in progress and we reached the target state, clear retries
+            if (actualMirrorState === targetMirrorState) {
+                retryCount = 0;
+                clearVerifyTimer();
+            } else if (!isPulsing && verifyTimer === null) {
+                // Physical manual hand wave by a human: sync target and virtual component
+                targetMirrorState = actualMirrorState;
+                updateVirtualState(actualMirrorState);
+            }
+
+            if (prevState !== actualMirrorState) {
+                resetAutoOffTimer();
+            }
+        } catch (e) {
+            Logger.error("Input", "Debounce callback error: " + e);
         }
-
-        resetAutoOffTimer();
     });
 }
 
@@ -214,24 +280,31 @@ function handlePhysicalInputChange(newState) {
 function registerStatusEndpoint() {
     try {
         HTTPServer.registerEndpoint("status", function (req, res) {
-            let nowSec = Math.floor(Date.now() / 1000);
-            let activeRuntime = 0;
-            if (actualMirrorState && turnOnTimestamp > 0) {
-                activeRuntime = nowSec - turnOnTimestamp;
-            }
-
-            let payload = {
-                power: actualMirrorState,
-                target: targetMirrorState,
-                pulsing: isPulsing,
-                retries: retryCount,
-                runtime_sec: activeRuntime,
-                auto_off_limit_min: CONFIG.autoOffMinutes
-            };
-
             res.headers = [["Content-Type", "application/json"]];
-            res.body = JSON.stringify(payload);
-            res.send();
+            try {
+                let activeRuntime = 0;
+                if (actualMirrorState && turnOnUptime > 0) {
+                    let curUp = getSysUptime();
+                    if (curUp >= turnOnUptime) activeRuntime = curUp - turnOnUptime;
+                }
+
+                let payload = {
+                    power: actualMirrorState,
+                    target: targetMirrorState,
+                    pulsing: isPulsing,
+                    retries: retryCount,
+                    runtime_sec: activeRuntime,
+                    auto_off_limit_min: CONFIG.autoOffMinutes
+                };
+
+                res.code = 200;
+                res.body = JSON.stringify(payload);
+                res.send();
+            } catch (e) {
+                res.code = 500;
+                res.body = JSON.stringify({ error: "" + e });
+                res.send();
+            }
         });
         Logger.info("HTTP", "Registered status endpoint at /script/1/status");
     } catch (e) {
@@ -241,22 +314,26 @@ function registerStatusEndpoint() {
 
 // Global Event Handler
 Shelly.addStatusHandler(function (status) {
-    // 1. Virtual Component Toggled (from App or RPC)
-    if (status.component === "boolean:" + CONFIG.vcMirrorState) {
-        if (isUpdatingVirtual) {
-            return; // Ignore internal self-updates
+    try {
+        // 1. Virtual Component Toggled (from App or RPC)
+        if (status.component === "boolean:" + CONFIG.vcMirrorState) {
+            if (virtualUpdateInFlight > 0) {
+                return; // Ignore internal self-updates
+            }
+            if (status.delta && status.delta.value !== undefined) {
+                Logger.info("Virtual", "Target state requested: " + status.delta.value);
+                requestTargetState(status.delta.value);
+            }
         }
-        if (status.delta && status.delta.value !== undefined) {
-            Logger.info("Virtual", "Target state requested: " + status.delta.value);
-            requestTargetState(status.delta.value);
-        }
-    }
 
-    // 2. Physical Demister Line Changed (Input S1)
-    if (status.component === "input:" + CONFIG.inSignal) {
-        if (status.delta && status.delta.state !== undefined) {
-            handlePhysicalInputChange(status.delta.state);
+        // 2. Physical Demister Line Changed (Input S1)
+        if (status.component === "input:" + CONFIG.inSignal) {
+            if (status.delta && status.delta.state !== undefined) {
+                handlePhysicalInputChange(status.delta.state);
+            }
         }
+    } catch (e) {
+        Logger.error("Handler", "Unhandled status handler error: " + e);
     }
 });
 
@@ -266,23 +343,33 @@ function init() {
 
     registerStatusEndpoint();
 
-    Shelly.call("Input.GetStatus", { id: CONFIG.inSignal }, function (res, err) {
-        if (!err && res && res.state !== undefined) {
-            actualMirrorState = res.state;
-            targetMirrorState = actualMirrorState;
-            isInitialized = true;
+    try {
+        Shelly.call("Input.GetStatus", { id: CONFIG.inSignal }, function (res, err) {
+            try {
+                if (!err && res && res.state !== undefined) {
+                    actualMirrorState = res.state;
+                    targetMirrorState = actualMirrorState;
+                    isInitialized = true;
 
-            Logger.info("Init", "Physical mirror state on boot: " + (actualMirrorState ? "ON" : "OFF"));
-            updateVirtualState(actualMirrorState);
-            resetAutoOffTimer();
-        } else {
-            Logger.error("Init", "Failed to read physical Input state on boot. Initializing as OFF.");
-            actualMirrorState = false;
-            targetMirrorState = false;
-            isInitialized = true;
-            updateVirtualState(false);
-        }
-    });
+                    Logger.info("Init", "Physical mirror state on boot: " + (actualMirrorState ? "ON" : "OFF"));
+                    updateVirtualState(actualMirrorState);
+                    resetAutoOffTimer();
+                } else {
+                    Logger.error("Init", "Failed to read physical Input state on boot. Initializing as OFF.");
+                    actualMirrorState = false;
+                    targetMirrorState = false;
+                    isInitialized = true;
+                    updateVirtualState(false);
+                }
+            } catch (e) {
+                Logger.error("Init", "Init callback error: " + e);
+                isInitialized = true;
+            }
+        });
+    } catch (e) {
+        Logger.error("Init", "Init RPC exception: " + e);
+        isInitialized = true;
+    }
 }
 
 init();
